@@ -43,7 +43,7 @@ neptune_r900:
           if (mine) id(water).publish_state(m.consumption * 0.001);
 ```
 
-[`example.yaml`](example.yaml) is a complete device: an ESP32-C3 SuperMini wired to a CC1101.
+[`example.yaml`](example.yaml) is a complete device: an ESP32 D1 Mini32 wired to a CC1101.
 It includes HA entities for consumption, leak, backflow and no-use, signal strength, hop
 status, and a meter discovery mode that lists every R900 in range.
 
