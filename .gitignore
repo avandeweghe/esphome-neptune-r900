@@ -1,0 +1,4 @@
+*.o
+/decode_test
+/hop_sim
+__pycache__/

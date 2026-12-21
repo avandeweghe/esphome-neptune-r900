@@ -1,0 +1,384 @@
+# Neptune R900 / E-Coder R900i water meter reader (ESP32-C3 + CC1101, 900 MHz).
+# The meter's R900 endpoint broadcasts an unencrypted OOK packet every 14 s (consumption,
+# leak, backflow and no-use flags); the CC1101 receives it in OOK packet mode and the
+# neptune_r900 component decodes it
+# (port of rtlamr's r900 parser, Reed-Solomon checked).
+# The meter hops over 50 channels (911-919 MHz) in a fixed order, one hop per transmission.
+# With Hop Following on, the component works out where the meter is in that order and retunes
+# the CC1101 to each next channel, so it can hear nearly every transmission instead of the
+# ~1 in 10 that land inside one fixed 812 kHz window. Hop Status shows searching / acquiring /
+# locked; if it never locks, turn Hop Following off to listen on the Frequency below as before.
+# Use a CC1101 module (and antenna) built for 868/915 MHz; the common 433 MHz ones are deaf here.
+# Board: ESP32-C3 SuperMini, wired like the other C3 + CC1101 builds (CC1101 pin -> C3):
+#   1 GND, 2 VCC (3.3 V), 3 GDO0 -> GPIO3, 4 CSN -> GPIO7, 5 SCK -> GPIO4,
+#   6 MOSI -> GPIO6, 7 MISO -> GPIO5, 8 GDO2 unused.
+# First run: leave Meter ID empty and turn on Meter Discovery; the log and the
+# Last Meter Heard sensor show every R900 in range (neighbours too). Put yours in Meter ID.
+substitutions:
+  # Default name
+  name: "water-meter-reader"
+  # Default friendly name
+  friendly_name: "Water Meter Reader"
+  # Description as appears in ESPHome & top of webserver page
+  device_description: "Neptune R900 water meter reader (ESP32-C3 + CC1101)"
+  # Project Name
+  project_name: "Neptune.R900-Reader"
+  # Release version of this yaml file
+  project_version: "v0.5.0"
+  # CC1101 pins
+  cc1101_cs_pin: GPIO7
+  cc1101_data_pin: GPIO3
+  # m³ per count of the Consumption field. 0.001 (1 L) on metric E-Coder R900i registers;
+  # check it against the register's digits and adjust (US meters often count 0.1 or 1 ft³/gal).
+  consumption_scale: "0.001"
+  # Your meter's R900 ID (10 digits, from Meter Discovery); the Meter ID box starts with this
+  # and can be changed from HA. Empty = not set yet.
+  meter_id: ""
+
+esphome:
+  name: "${name}"
+  friendly_name: "${friendly_name}"
+  comment: "${device_description}"
+  project:
+    name: "${project_name}"
+    version: "${project_version}"
+  on_boot:
+    priority: -100
+    then:
+      - lambda: |-
+          id(r900).set_meter_id(strtoul(id(meter_id).state.c_str(), nullptr, 10));
+          id(r900).set_search_frequency(id(rf_frequency).state * 1e6f);
+          id(r900).set_search_bandwidth(atof(id(rf_bandwidth).current_option().c_str()) * 1000.0f);
+          id(r900).set_track_bandwidth(atof(id(track_bandwidth).current_option().c_str()) * 1000.0f);
+          id(r900).set_hop_following(id(hop_following).state);
+
+esp32:
+  board: esp32-c3-devkitm-1
+  variant: esp32c3
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+external_components:
+  - source: github://avandeweghe/esphome-neptune-r900@main
+    components: [neptune_r900]
+    refresh: 1d
+
+logger:
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+spi:
+  clk_pin: GPIO4
+  miso_pin: GPIO5
+  mosi_pin: GPIO6
+
+cc1101:
+  id: transceiver
+  cs_pin: ${cc1101_cs_pin}
+  # GDO0 signals "packet received" to the ESP32
+  gdo0_pin: ${cc1101_data_pin}
+  # neptune_r900 retunes frequency and filter at run time (Frequency / Hop Following below)
+  frequency: 912.38MHz
+  modulation_type: ASK/OOK
+  # One chip = 1/32768 s (30.5 µs); the CC1101 recovers the chip clock itself
+  symbol_rate: 32768
+  filter_bandwidth: 812kHz
+  # Packet mode: the CC1101 waits for the 16-bit sync A9 66 (the start of the R900 sync word)
+  # and then clocks in 23 bytes: 69 65 (rest of the sync) + 21 payload bytes, one symbol each.
+  # No CRC or whitening; the R900's own Reed-Solomon check is done by neptune_r900.
+  packet_mode: true
+  packet_length: 23
+  crc_enable: false
+  whitening: false
+  sync_mode: 16/16
+  sync1: 0xA9
+  sync0: 0x66
+  on_packet:
+    then:
+      - lambda: 'id(rf_syncs)++;'
+
+neptune_r900:
+  id: r900
+  cc1101_id: transceiver
+  # m = decoded packet (any meter), rssi in dBm, mine = it's the meter in Meter ID
+  on_message:
+    then:
+      - lambda: |-
+          id(rf_packets)++;
+          if (id(meter_discovery).state) {
+            char line[160];
+            snprintf(line, sizeof(line),
+                     "ID %u Consumption %u Unkn1 0x%02X NoUse %u BackFlow %u Unkn3 %u Leak %u LeakNow %u",
+                     (unsigned) m.id, (unsigned) m.consumption, m.unkn1, m.nouse, m.backflow, m.unkn3, m.leak,
+                     m.leaknow);
+            id(last_meter_heard).publish_state(line);
+          }
+          if (!mine) return;
+          id(my_packets)++;
+          id(last_my_packet) = millis();
+          id(last_rssi).publish_state(rssi);
+          id(meter_online).publish_state(true);
+          id(water_consumption).publish_state(m.consumption * ${consumption_scale});
+          id(leak_now).publish_state(m.leaknow);
+          id(water_leak).publish_state(m.leaknow > 0);
+          id(leak_days).publish_state(m.leak);
+          id(backflow).publish_state(m.backflow);
+          // Only the low 3 bits are the no-use bucket (0 none ... 6 all 35 days); some meters
+          // set undocumented higher bits (e.g. 32), which rtlamr's 6-bit field includes
+          id(no_use_days).publish_state(m.nouse & 7);
+
+globals:
+  # Per-minute RF counters (published by the interval below, then reset)
+  - id: rf_syncs
+    type: uint32_t
+    initial_value: '0'
+  - id: rf_packets
+    type: uint32_t
+    initial_value: '0'
+  - id: my_packets
+    type: uint32_t
+    initial_value: '0'
+  - id: last_my_packet
+    type: uint32_t
+    initial_value: '0'
+
+interval:
+  - interval: 60s
+    then:
+      - lambda: |-
+          id(stat_syncs).publish_state(id(rf_syncs));
+          id(stat_packets).publish_state(id(rf_packets));
+          id(stat_my_packets).publish_state(id(my_packets));
+          id(rf_syncs) = id(rf_packets) = id(my_packets) = 0;
+          // Meter Signal goes off after 30 minutes without a packet from our meter
+          if (id(last_my_packet) == 0 || millis() - id(last_my_packet) > 1800000)
+            id(meter_online).publish_state(false);
+
+text:
+  - platform: template
+    name: "Meter ID"
+    id: meter_id
+    icon: mdi:identifier
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: "${meter_id}"
+    max_length: 10
+    entity_category: config
+    on_value:
+      then:
+        - lambda: 'id(r900).set_meter_id(strtoul(x.c_str(), nullptr, 10));'
+
+number:
+  - platform: template
+    name: "Frequency"
+    id: rf_frequency
+    icon: mdi:sine-wave
+    unit_of_measurement: MHz
+    # Where to listen while searching (or always, with Hop Following off). The R900 hops over
+    # about 911.1-919.1 MHz; anywhere in that band hears the same share of transmissions.
+    min_value: 911.4
+    max_value: 918.8
+    step: 0.01
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 912.38
+    entity_category: config
+    on_value:
+      then:
+        - lambda: 'id(r900).set_search_frequency(x * 1e6f);'
+
+select:
+  - platform: template
+    name: "Filter Bandwidth"
+    id: rf_bandwidth
+    icon: mdi:arrow-expand-horizontal
+    options: ["203 kHz", "325 kHz", "406 kHz", "541 kHz", "650 kHz", "812 kHz"]
+    initial_option: "812 kHz"
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    on_value:
+      then:
+        - lambda: 'id(r900).set_search_bandwidth(atof(x.c_str()) * 1000.0f);'
+  - platform: template
+    name: "Tracking Filter Bandwidth"
+    id: track_bandwidth
+    icon: mdi:arrow-collapse-horizontal
+    # Filter used once locked onto the hops: narrower rejects more noise, wider tolerates
+    # errors in the channel list. Channels are 131 kHz apart.
+    options: ["162 kHz", "203 kHz", "270 kHz", "325 kHz", "406 kHz"]
+    initial_option: "325 kHz"
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    on_value:
+      then:
+        - lambda: 'id(r900).set_track_bandwidth(atof(x.c_str()) * 1000.0f);'
+
+switch:
+  - platform: template
+    name: "Meter Discovery"
+    id: meter_discovery
+    icon: mdi:radar
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    entity_category: config
+    turn_off_action:
+      - text_sensor.template.publish:
+          id: last_meter_heard
+          state: ""
+  - platform: template
+    name: "Hop Following"
+    id: hop_following
+    icon: mdi:sine-wave
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    entity_category: config
+    turn_on_action:
+      - lambda: 'id(r900).set_hop_following(true);'
+    turn_off_action:
+      - lambda: 'id(r900).set_hop_following(false);'
+
+text_sensor:
+  - platform: template
+    name: "Last Meter Heard"
+    id: last_meter_heard
+    icon: mdi:water-pump
+    entity_category: diagnostic
+  - platform: template
+    name: "Hop Status"
+    id: hop_status
+    icon: mdi:radio-tower
+    entity_category: diagnostic
+    update_interval: 5s
+    lambda: 'return id(r900).hop_status();'
+
+binary_sensor:
+  - platform: template
+    name: "Water Leak"
+    id: water_leak
+    device_class: moisture
+  - platform: template
+    name: "Meter Signal"
+    id: meter_online
+    device_class: connectivity
+    entity_category: diagnostic
+
+sensor:
+  - platform: template
+    name: "Water Consumption"
+    id: water_consumption
+    unit_of_measurement: "m³"
+    device_class: water
+    state_class: total_increasing
+    accuracy_decimals: 3
+    icon: mdi:water
+    # The meter repeats the same reading every 14 s; pass changes, plus one every 10 min
+    filters:
+      - or:
+          - delta: 0.0005
+          - throttle: 10min
+  - platform: template
+    name: "Leak Now"
+    id: leak_now
+    icon: mdi:water-alert
+    accuracy_decimals: 0
+    # 0 none, 1 intermittent, 2 continuous (past 24 h)
+    filters:
+      - or:
+          - delta: 0.5
+          - throttle: 10min
+  - platform: template
+    name: "Leak Days (35 d)"
+    id: leak_days
+    icon: mdi:calendar-alert
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    filters:
+      - or:
+          - delta: 0.5
+          - throttle: 10min
+  - platform: template
+    name: "Backflow (35 d)"
+    id: backflow
+    icon: mdi:swap-horizontal
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    filters:
+      - or:
+          - delta: 0.5
+          - throttle: 10min
+  - platform: template
+    name: "No-Use Days (35 d)"
+    id: no_use_days
+    icon: mdi:calendar-blank
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    filters:
+      - or:
+          - delta: 0.5
+          - throttle: 10min
+  - platform: template
+    name: "Meter Signal Strength"
+    id: last_rssi
+    icon: mdi:signal
+    unit_of_measurement: dBm
+    device_class: signal_strength
+    state_class: measurement
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    filters:
+      - throttle: 60s
+  - platform: template
+    name: "Tuned Frequency"
+    id: tuned_frequency
+    icon: mdi:sine-wave
+    unit_of_measurement: MHz
+    accuracy_decimals: 3
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: 'return id(r900).tuned_frequency() / 1e6f;'
+  - platform: template
+    name: "Hop Timing Error"
+    id: hop_timing
+    icon: mdi:timer-outline
+    unit_of_measurement: ms
+    state_class: measurement
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: 'return id(r900).tracker().residual_ms();'
+  - platform: template
+    name: "RF Sync Words per Minute"
+    id: stat_syncs
+    icon: mdi:radio-tower
+    unit_of_measurement: "/min"
+    accuracy_decimals: 0
+    entity_category: diagnostic
+  - platform: template
+    name: "R900 Packets per Minute"
+    id: stat_packets
+    icon: mdi:radio-tower
+    unit_of_measurement: "/min"
+    accuracy_decimals: 0
+    entity_category: diagnostic
+  - platform: template
+    name: "My Meter Packets per Minute"
+    id: stat_my_packets
+    icon: mdi:radio-tower
+    unit_of_measurement: "/min"
+    accuracy_decimals: 0
+    entity_category: diagnostic
